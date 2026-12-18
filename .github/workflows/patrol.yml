@@ -1,0 +1,30 @@
+name: Robot patrol
+
+on:
+  schedule:
+    - cron: "17 3 * * *"   # every day at 03:17 UTC
+  workflow_dispatch:        # adds a "Run workflow" button
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  draw:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Draw the patrol
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/patrol.py "$GITHUB_REPOSITORY_OWNER" patrol.svg
+      - name: Save it if it changed
+        run: |
+          git add patrol.svg
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update patrol"
+          git push
