@@ -1,26 +1,31 @@
-"""Draws a robot dog patrolling your GitHub contribution graph as an animated SVG.
+"""Draws a self-driving car exploring your GitHub contributions as a city (animated SVG).
+
+Every day is a building. The car picks the busier streets, and its lidar lights up
+each building it passes. Then it reverses into its parking bay and starts again.
 
 Usage: GITHUB_TOKEN=... python patrol.py <github-user> <output.svg>
        python patrol.py --demo <output.svg>      (random sample data)
 Standard library only.
 """
 import json
+import math
 import os
 import random
 import sys
 import urllib.request
 
 # ---- Change these to taste -------------------------------------------------
-BACKGROUND = "#0d1117"
-CELLS = ["#1b222c", "#0e4d3a", "#13805a", "#22b57a", "#6ff0b0"]  # none -> most
-BODY, DARK, ACCENT, BEAM = "#e6edf3", "#8b98a8", "#ff8a3d", "#7ee7ff"
-# Timeline in seconds: leave dock, reach end, start back, arrive at dock, loop
-LEAVE, END, BACK, HOME, LOOP = 1.5, 14.0, 14.8, 24.5, 28.0
+ROAD, BLOCK = "#0d1117", "#161d27"
+UNSEEN = "#222c39"                                        # days not scanned yet
+CELLS = ["#1c2430", "#0f5a43", "#15895f", "#25bd80", "#74f2b4"]  # none -> most
+BODY, GLASS, LIDAR, ROUTE = "#f2f5f8", "#1d2733", "#7ee7ff", "#ff8a3d"
+TOP_SPEED, TURN_SPEED, ACCEL = 125, 58, 110               # pixels per second
+REACH = 50                                                # lidar radius
 # ----------------------------------------------------------------------------
 
-W, H = 884, 222
-DOCK_X, GRID_X, GRID_Y, PITCH, CELL = 52, 100, 44, 14, 11
-GROUND = 196
+CELL, PITCH, STREET, WEEKS_PER_BLOCK = 11, 13, 20, 5
+LEFT, TOP = 44, 8
+STEP = 0.1                                                # seconds per keyframe
 LEVELS = ["NONE", "FIRST_QUARTILE", "SECOND_QUARTILE", "THIRD_QUARTILE", "FOURTH_QUARTILE"]
 
 QUERY = """query($login:String!){user(login:$login){contributionsCollection{
@@ -50,107 +55,190 @@ def demo():
     return weeks, 412
 
 
-def pct(seconds):
-    return f"{100 * seconds / LOOP:.2f}%"
+# ---- City layout: streets run above day 0, below day 1, below day 4, below day 6
+
+def cell_x(week):
+    return LEFT + STREET * (week // WEEKS_PER_BLOCK + 1) + week * PITCH
 
 
-def window(name, start, stop):
-    """Keyframes that show an element only between two moments."""
-    if start <= 0:
-        return f"@keyframes {name}{{0%,{pct(stop)}{{opacity:1}}{pct(stop + .2)},100%{{opacity:0}}}}"
-    tail = ("100%{opacity:1}" if stop >= LOOP
-            else f"{pct(stop)}{{opacity:1}}{pct(stop + .2)},100%{{opacity:0}}")
-    return f"@keyframes {name}{{0%,{pct(start)}{{opacity:0}}{pct(start + .2)}{{opacity:1}}{tail}}}"
+def cell_y(day):
+    return TOP + STREET * (1 + (day > 1) + (day > 4)) + day * PITCH
 
 
-def leg(x, color, phase, moving):
-    t, s = (f' class="thigh {phase}"', f' class="shin {phase}"') if moving else (
-        ' transform="rotate(32)"', ' transform="rotate(-62)"')
-    return (f'<g transform="translate({x} -22)"><g{t}>'
-            f'<path d="M0 0V12" stroke="{color}" stroke-width="5"/>'
-            f'<g transform="translate(0 12)"><g{s}><path d="M0 0V12" stroke="{color}" stroke-width="3"/>'
-            f'<circle cy="12" r="2" fill="{ACCENT}"/></g></g></g></g>')
+def street_y(i):
+    return TOP + STREET * (i + .5) + PITCH * (0, 2, 5, 7)[i]
 
 
-def legs(moving):
-    return (leg(-15, DARK, "b", moving) + leg(17, DARK, "a", moving)
-            + leg(-19, BODY, "a", moving) + leg(13, BODY, "b", moving))
+def avenue_x(block, weeks):
+    return LEFT + STREET * (block + .5) + min(block * WEEKS_PER_BLOCK, weeks) * PITCH
 
+
+# ---- Route planning
+
+def plan(weeks):
+    """Pick a street per block: out along the top half, back along the bottom half."""
+    blocks = math.ceil(len(weeks) / WEEKS_PER_BLOCK)
+
+    def busy(block, days):
+        part = weeks[block * WEEKS_PER_BLOCK:(block + 1) * WEEKS_PER_BLOCK]
+        return sum(level for week in part for day, level in week if day in days)
+
+    def weave(options, locked=()):
+        picks = []
+        for b in range(blocks):
+            first, second = options
+            choice = first[0] if busy(b, first[1]) > busy(b, second[1]) else second[0]
+            if picks[-2:] == [choice] * 2:                # avoid long straight runs
+                choice = first[0] if choice == second[0] else second[0]
+            picks.append(2 if b in locked else choice)
+        return picks
+
+    out = weave([(0, (0, 1)), (1, (2, 3))])
+    # Where the car took the top street, it must return close enough to see the middle.
+    back = weave([(2, (3, 4)), (3, (5, 6))], {b for b, s in enumerate(out) if s == 0})
+
+    n = len(weeks)
+    points = []
+    for b in range(blocks):
+        points += [(avenue_x(b, n), street_y(out[b])), (avenue_x(b + 1, n), street_y(out[b]))]
+    for b in reversed(range(blocks)):
+        points += [(avenue_x(b + 1, n), street_y(back[b])), (avenue_x(b, n), street_y(back[b]))]
+    return points
+
+
+def trace(points, radius=10):
+    """Turn corner points into a dense line with rounded corners: [(x, y, is_turn)]."""
+    corners = [points[0]]
+    for i in range(1, len(points) - 1):
+        (ax, ay), (bx, by), (cx, cy) = corners[-1], points[i], points[i + 1]
+        if abs((bx - ax) * (cy - by) - (by - ay) * (cx - bx)) > 1e-6:
+            corners.append(points[i])
+    corners.append(points[-1])
+
+    line = [(*corners[0], False)]
+
+    def straight(x, y):
+        px, py, _ = line[-1]
+        count = max(1, round(math.hypot(x - px, y - py)))
+        line.extend((px + (x - px) * k / count, py + (y - py) * k / count, False)
+                    for k in range(1, count + 1))
+
+    for a, b, c in zip(corners, corners[1:], corners[2:]):
+        r = min(radius, math.dist(a, b) / 2, math.dist(b, c) / 2)
+        ux, uy = (b[0] - a[0]) / math.dist(a, b), (b[1] - a[1]) / math.dist(a, b)
+        vx, vy = (c[0] - b[0]) / math.dist(b, c), (c[1] - b[1]) / math.dist(b, c)
+        straight(b[0] - ux * r, b[1] - uy * r)
+        for k in range(1, 17):
+            t = math.pi / 2 * k / 16
+            line.append((b[0] - ux * r * (1 - math.sin(t)) + vx * r * (1 - math.cos(t)),
+                         b[1] - uy * r * (1 - math.sin(t)) + vy * r * (1 - math.cos(t)), True))
+    straight(*corners[-1])
+    return line
+
+
+def drive(line, reverse=False):
+    """Follow a line within speed and acceleration limits: [(x, y, angle, distance)]."""
+    gaps = [math.dist(a[:2], b[:2]) for a, b in zip(line, line[1:])]
+    top = 34 if reverse else TOP_SPEED
+    speed = [min(top, TURN_SPEED) if p[2] else top for p in line]
+    speed[0] = speed[-1] = 4
+    for i in range(1, len(line)):
+        speed[i] = min(speed[i], math.sqrt(speed[i - 1] ** 2 + 2 * ACCEL * gaps[i - 1]))
+    for i in reversed(range(len(line) - 1)):
+        speed[i] = min(speed[i], math.sqrt(speed[i + 1] ** 2 + 2 * ACCEL * gaps[i]))
+
+    poses, clock, travelled, due = [], 0, 0, 0
+    for i, gap in enumerate(gaps):
+        (ax, ay, _), (bx, by, _) = line[i], line[i + 1]
+        took = gap / ((speed[i] + speed[i + 1]) / 2)
+        angle = math.degrees(math.atan2(by - ay, bx - ax)) + (180 if reverse else 0)
+        while due <= clock + took:
+            f = (due - clock) / took
+            poses.append((ax + (bx - ax) * f, ay + (by - ay) * f, angle, travelled + gap * f))
+            due += STEP
+        clock += took
+        travelled += gap
+    return poses
+
+
+# ---- Drawing
 
 def render(weeks, total):
-    last_x = GRID_X + (len(weeks) - 1) * PITCH + CELL / 2
-    css, cells = [], []
-    for i, week in enumerate(weeks):
-        x = GRID_X + i * PITCH
-        seen = LEAVE + (END - LEAVE) * (x + CELL / 2 - DOCK_X) / (last_x - DOCK_X)
-        lit = []
+    n = len(weeks)
+    width = round(avenue_x(math.ceil(n / WEEKS_PER_BLOCK), n) + STREET / 2 + 12)
+    height = round(street_y(3) + STREET / 2 + TOP)
+
+    bay = (LEFT - 18, (street_y(1) + street_y(2)) / 2)
+    avenue = avenue_x(0, n)
+    route = plan(weeks)
+    meet = (avenue, bay[1] - 22)                          # stop here, then reverse in
+    way = trace([bay, (avenue, bay[1])] + route + [meet])
+    parking = trace([meet, (avenue, bay[1]), bay])
+
+    still = lambda pose, seconds: [pose] * round(seconds / STEP)
+    poses = still((*bay, 0, 0), .8) + drive(way)
+    arrived = len(poses)
+    length = poses[-1][3]
+    poses += still(poses[-1], .4)
+    poses += [(x, y, a, length) for x, y, a, _ in drive(parking, reverse=True)]
+    poses += still((*bay, 0, length), 2.2)
+
+    angles = [poses[0][2]]                                # unwrap so turns never spin back
+    for pose in poses[1:]:
+        angles.append(angles[-1] + (pose[2] - angles[-1] + 180) % 360 - 180)
+    loop = (len(poses) - 1) * STEP
+    timing = f'dur="{loop:.1f}s" repeatCount="indefinite"'
+
+    def track(values):
+        return ";".join(values)
+
+    num = lambda v: f"{v:.1f}".rstrip("0").rstrip(".")
+    blocks, cells = [], []
+    for b in range(math.ceil(n / WEEKS_PER_BLOCK)):
+        count = min(WEEKS_PER_BLOCK, n - b * WEEKS_PER_BLOCK)
+        for first, days in ((0, 2), (2, 3), (5, 2)):
+            blocks.append(f'<rect x="{cell_x(b * WEEKS_PER_BLOCK) - 2}" y="{cell_y(first) - 2}" '
+                          f'width="{count * PITCH + 2}" height="{days * PITCH + 2}" rx="4"/>')
+    for w, week in enumerate(weeks):
         for day, level in week:
-            rect = f'x="{x}" y="{GRID_Y + day * PITCH}" width="{CELL}" height="{CELL}" rx="2.5"'
-            cells.append(f'<rect {rect} fill="{CELLS[0]}"/>')
-            if level:
-                lit.append(f'<rect {rect} fill="{CELLS[level]}"/>')
-        if lit:
-            css.append(f"@keyframes w{i}{{0%,{pct(seen - .05)}{{opacity:.12}}"
-                       f"{pct(seen + .2)},{pct(HOME + 1.5)}{{opacity:1}}{pct(LOOP - .4)},100%{{opacity:.12}}}}"
-                       f".w{i}{{animation-name:w{i}}}")
-            cells.append(f'<g class="t w{i}">{"".join(lit)}</g>')
+            x, y = cell_x(w), cell_y(day)
+            rect = f'x="{x}" y="{y}" width="{CELL}" height="{CELL}" rx="2.5"'
+            if not level:
+                cells.append(f'<rect {rect} fill="{CELLS[0]}"/>')
+                continue
+            away = [math.hypot(p[0] - x - CELL / 2, p[1] - y - CELL / 2) for p in poses[:arrived]]
+            seen = next((i for i, d in enumerate(away) if d < REACH), away.index(min(away)))
+            at = max(seen * STEP / loop, .001)
+            cells.append(
+                f'<rect {rect} class="c{level}" fill="{UNSEEN}"><animate attributeName="fill" {timing} '
+                f'keyTimes="0;{at:.4f};{at + .004:.4f};{at + .02:.4f};{1 - 1.2 / loop:.4f};1" '
+                f'values="{UNSEEN};{UNSEEN};#d8fbff;{CELLS[level]};{CELLS[level]};{UNSEEN}"/></rect>')
 
-    css += [
-        window("patrol", LEAVE, END), window("return", BACK, HOME),
-        window("walk", LEAVE, HOME), window("charge", HOME, LOOP), window("idle", 0, LEAVE),
-        f"@keyframes stand{{0%,{pct(LEAVE)}{{opacity:1}}{pct(LEAVE + .01)},{pct(HOME)}{{opacity:0}}"
-        f"{pct(HOME + .01)},100%{{opacity:1}}}}",
-        f"@keyframes step{{0%,{pct(LEAVE)}{{opacity:0}}{pct(LEAVE + .01)},{pct(HOME)}{{opacity:1}}"
-        f"{pct(HOME + .01)},100%{{opacity:0}}}}",
-        f"@keyframes move{{0%,{pct(LEAVE)}{{transform:translateX({DOCK_X}px)}}"
-        f"{pct(END)},{pct(BACK)}{{transform:translateX({last_x}px)}}"
-        f"{pct(HOME)},100%{{transform:translateX({DOCK_X}px)}}}}",
-        f"@keyframes turn{{0%,{pct(END + .1)}{{transform:scaleX(1)}}{pct(BACK - .1)},{pct(HOME + .2)}"
-        f"{{transform:scaleX(-1)}}{pct(HOME + .9)},100%{{transform:scaleX(1)}}}}",
-        f"@keyframes battery{{0%,{pct(LEAVE)}{{transform:scaleX(1)}}{pct(HOME)}{{transform:scaleX(.18)}}"
-        f"{pct(LOOP - .3)},100%{{transform:scaleX(1)}}}}",
-        "@keyframes thigh{0%,100%{transform:rotate(52deg)}50%{transform:rotate(4deg)}}",
-        "@keyframes shin{0%,100%{transform:rotate(-58deg)}25%{transform:rotate(-88deg)}"
-        "50%{transform:rotate(-52deg)}75%{transform:rotate(-40deg)}}",
-        "@keyframes bob{50%{transform:translateY(-1.2px)}}",
-        f".t{{animation-duration:{LOOP}s;animation-timing-function:linear;animation-iteration-count:infinite}}",
-        ".thigh{animation:thigh .56s ease-in-out infinite}.shin{animation:shin .56s ease-in-out infinite}"
-        ".b{animation-delay:-.28s}.bob{animation:bob .28s ease-in-out infinite}",
-        "text{font:600 11px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#8b98a8}",
-        # People who turned motion off get a still picture with everything lit.
-        "@media(prefers-reduced-motion:reduce){*{animation:none!important}.off{opacity:0}}",
-    ]
-    for name in ("patrol", "return", "charge", "idle", "stand", "step", "move", "turn", "battery"):
-        css.append(f".{name}{{animation-name:{name}}}")
+    path = "M" + "L".join(f"{num(x)} {num(y)}" for x, y, _ in way[::3] + way[-1:])
+    move = track(f"{num(p[0])} {num(p[1])}" for p in poses)
+    turn = track(num(a) for a in angles)
+    ahead = track(num(-p[3]) for p in poses)
+    by = bay[1]
 
-    still = f' style="transform:translateX({DOCK_X}px)"'
-    robot = f'''<g class="t move"{still}>
-<path class="t patrol off" d="M-2 -42L-8 {GRID_Y - GROUND - 6}H8L2 -42Z" fill="url(#beam)"/>
-<g class="t turn">
-<g class="t step off">{legs(True)}</g><g class="t stand">{legs(False)}</g>
-<g class="bob">
-<rect x="-25" y="-33" width="46" height="13" rx="5" fill="{BODY}"/>
-<rect x="-15" y="-29" width="20" height="3" rx="1.5" fill="{ACCENT}"/>
-<path d="M19 -31L26 -37" stroke="{DARK}" stroke-width="5"/>
-<rect x="22" y="-43" width="15" height="11" rx="4" fill="{BODY}"/>
-<rect x="30" y="-40" width="7" height="4" rx="2" fill="{DARK}"/>
-<rect x="-5" y="-38" width="10" height="5" rx="1" fill="{DARK}"/>
-<rect x="-4" y="-42" width="8" height="5" rx="2" fill="{BEAM}"/>
-</g></g></g>'''
-
-    unit = "contribution" if total == 1 else "contributions"
-    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-label="Robot dog patrolling a year of GitHub contributions: {total} {unit}">
-<style>{"".join(css)}</style>
-<defs><linearGradient id="beam" x1="0" y1="1" x2="0" y2="0"><stop stop-color="{BEAM}" stop-opacity=".75"/><stop offset="1" stop-color="{BEAM}" stop-opacity=".12"/></linearGradient></defs>
-<rect width="{W}" height="{H}" rx="12" fill="{BACKGROUND}"/>
-<g><text class="t idle off" x="{GRID_X}" y="26">ready</text><text class="t patrol off" x="{GRID_X}" y="26">scanning commits</text><text class="t return off" x="{GRID_X}" y="26">returning to dock</text><text class="t charge" x="{GRID_X}" y="26">charging</text></g>
-<text x="{GRID_X + (len(weeks) - 1) * PITCH + CELL}" y="26" text-anchor="end">{total:,} {unit} in the last year</text>
+    return f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="Self-driving car exploring a city built from {total} GitHub contributions">
+<style>@media(prefers-reduced-motion:reduce){{.moving{{display:none}}{"".join(f".c{i}{{fill:{CELLS[i]}!important}}" for i in range(1, 5))}}}</style>
+<defs><radialGradient id="scan"><stop offset=".2" stop-color="{LIDAR}" stop-opacity=".14"/><stop offset="1" stop-color="{LIDAR}" stop-opacity=".02"/></radialGradient>
+<linearGradient id="lamp"><stop stop-color="#fff3c4" stop-opacity=".6"/><stop offset="1" stop-color="#fff3c4" stop-opacity="0"/></linearGradient></defs>
+<rect width="{width}" height="{height}" rx="12" fill="{ROAD}"/>
+<g fill="{BLOCK}">{"".join(blocks)}</g>
+<path d="M{LEFT - 2} {by - 10}H{LEFT - 33}V{by + 10}H{LEFT - 2}" fill="none" stroke="#4a586a" stroke-width="1.5" stroke-linejoin="round"/>
 {"".join(cells)}
-<path d="M20 {GROUND + 1}H{W - 20}" stroke="#2b3440" stroke-width="2" stroke-linecap="round"/>
-<g><rect x="18" y="{GROUND - 5}" width="66" height="6" rx="2" fill="#3a4553"/><rect x="18" y="{GROUND - 34}" width="5" height="34" rx="2" fill="#3a4553"/>
-<rect x="28" y="16" width="30" height="13" rx="3.5" fill="none" stroke="{DARK}" stroke-width="1.5"/><rect x="59.5" y="20" width="2.5" height="5" rx="1" fill="{DARK}"/>
-<g transform="translate(30.5 18.5)"><rect class="t battery" width="25" height="8" rx="1.5" fill="{CELLS[3]}"/></g></g>
-<g fill="none" stroke-linecap="round" transform="translate(0 {GROUND})">{robot}</g>
+<g class="moving">
+<path d="{path}" fill="none" stroke="{ROUTE}" stroke-width="2.5" stroke-linejoin="round" stroke-dasharray="95 {num(length + 200)}"><animate attributeName="stroke-dashoffset" {timing} values="{ahead}"/></path>
+<g><animateTransform attributeName="transform" type="translate" {timing} values="{move}"/>
+<circle r="{REACH}" fill="url(#scan)" stroke="{LIDAR}" stroke-opacity=".45"/>
+<path d="M0 0L{REACH} 0A{REACH} {REACH} 0 0 0 {num(REACH * .77)} {num(-REACH * .64)}Z" fill="{LIDAR}" fill-opacity=".2"><animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="1.1s" repeatCount="indefinite"/></path>
+<g><animateTransform attributeName="transform" type="rotate" {timing} values="{turn}"/><g transform="scale(1.15)">
+<path d="M10 -4L34 -10V10L10 4Z" fill="url(#lamp)"/>
+<rect x="-11" y="-6" width="22" height="12" rx="4" fill="{BODY}"/>
+<path d="M3 -4.5Q6.5 0 3 4.5L0 3.5V-3.5Z" fill="{GLASS}"/><path d="M-8 -4Q-9 0 -8 4L-6 3.5V-3.5Z" fill="{GLASS}"/>
+<path d="M-10.5 -4.5V-2M-10.5 2V4.5" stroke="#ff5a4f" stroke-width="1.6"/>
+<circle cx="-3" r="2.4" fill="{LIDAR}" stroke="{GLASS}"/></g></g></g></g>
 </svg>
 '''
 
